@@ -142,7 +142,7 @@ function lobby(port=8080,host='127.0.0.1'){
   const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
   function state(r){
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,started:r.started,rules:r.rules,winner:r.winner,
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function standings(r,winner){
@@ -199,14 +199,15 @@ function lobby(port=8080,host='127.0.0.1'){
         w.room=r;w.nick=m.name;r.people.add(w);state(r);refresh();return
       }
       if(m.type==='nextRound'){
-        if(w!==r.host)return error('次の試合を準備できるのはホストだけです')
-        if(r.mode!=='Nemesis'||!r.started||m.round!==r.round)return error('現在の試合では操作できません')
+        if(w!==r.host)return error('次のラン・試合を準備できるのはホストだけです')
+        if(!r.started||m.round!==r.round)return error('この操作は現在のプレイ中のみ有効です')
         if([...r.people].some(p=>!p.supportsRounds))return error('全員のEmberを0.14以降に更新してください')
         const old=r.rules.seed
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
         r.round++
         r.started=false
         r.winner=undefined
+        if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
         for(const p of r.people){
           Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,share:false,receive:false,
             watch:null,watchUntil:0,clipLeft:0,clipUntil:0,lastReplay:0,lastLive:0})
