@@ -4,6 +4,10 @@ const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
 // Inventory is display-only. Never relay asset paths or arbitrary mod fields.
+function perkIds(input){
+  if(!Array.isArray(input))return []
+  return input.slice(0,10).filter(id=>typeof id==='string'&&/^[-.\w]{1,128}$/.test(id))
+}
 function wandList(input){
   function list(a,max){
     if(a&&typeof a==='object'&&!Object.keys(a).length)return []
@@ -210,7 +214,7 @@ function lobby(port=8080,host='127.0.0.1'){
         r.winner=undefined
         if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
         for(const p of r.people){
-          Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,share:false,receive:false,
+          Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,perks:undefined,share:false,receive:false,
             watch:null,watchUntil:0,clipLeft:0,clipUntil:0,lastReplay:0,lastLive:0})
         }
         state(r);refresh();return
@@ -263,14 +267,14 @@ function lobby(port=8080,host='127.0.0.1'){
       relay(r,w,m,send)
       if(m.type==='wands'&&r.started&&w.ready){
         const data=wandList(m.data)
-        if(data)w.wands=data
+        if(data){w.wands=data;w.perks=perkIds(m.perks)}
         return
       }
       if(m.type==='inspect'&&r.started&&w.ready){
         const target=[...r.people].find(p=>p.id===m.id)
         if(!target||target===w)return
         const allowed=r.mode==='Together'||w.out||(r.rules.teams&&w.team&&w.team===target.team)
-        send(w,{type:'inspection',id:target.id,denied:!allowed,data:allowed?target.wands:undefined})
+        send(w,{type:'inspection',id:target.id,denied:!allowed,data:allowed?target.wands:undefined,perks:allowed?target.perks:undefined})
         return
       }
       if(m.type==='game'&&r.started&&w.ready){
@@ -315,6 +319,6 @@ function lobby(port=8080,host='127.0.0.1'){
   })
   return server.listen(port,host)
 }
-module.exports={lobby,game,send,sanitize,roomRules,validSeed,newSeed,distribute,wandList}
+module.exports={lobby,game,send,sanitize,roomRules,validSeed,newSeed,distribute,wandList,perkIds}
 if(require.main===module)lobby(Number(process.env.PORT||8080),process.env.HOST||'127.0.0.1')
 
