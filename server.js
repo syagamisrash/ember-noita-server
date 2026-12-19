@@ -3,6 +3,18 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
+const VERSION='0.15.2'
+function updateNotice(version,latest=VERSION){
+  const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
+  if(valid){
+    const current=version.split('.').map(Number),target=latest.split('.').map(Number)
+    let diff=0
+    for(let i=0;i<3&&!diff;i++)diff=(target[i]||0)-(current[i]||0)
+    if(diff<=0)return
+  }
+  const from=valid?'現在のEmber '+version+'　':''
+  return {type:'notice',update:true,message:from+'推奨版 '+latest+'　Emberを更新してください。配布元から新版のZIPを入手し、別フォルダーに展開して Ember.cmd を起動してください。'}
+}
 // Inventory is display-only. Never relay asset paths or arbitrary mod fields.
 function perkIds(input){
   if(!Array.isArray(input))return []
@@ -170,6 +182,9 @@ function lobby(port=8080,host='127.0.0.1'){
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
     send(w,{type:'rooms',rooms:list(),teleportRules:true})
+    // Older clients omit the version but can already display notices.
+    const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
+    if(notice)send(w,notice)
     let time=Date.now(),count=0
     w.on('message',buf=>{
       if(Date.now()-time>1000){time=Date.now();count=0}
@@ -319,6 +334,6 @@ function lobby(port=8080,host='127.0.0.1'){
   })
   return server.listen(port,host)
 }
-module.exports={lobby,game,send,sanitize,roomRules,validSeed,newSeed,distribute,wandList,perkIds}
+module.exports={lobby,game,send,sanitize,roomRules,validSeed,newSeed,distribute,wandList,perkIds,VERSION,updateNotice}
 if(require.main===module)lobby(Number(process.env.PORT||8080),process.env.HOST||'127.0.0.1')
 
