@@ -1,0 +1,295 @@
+const http = require('node:http')
+const {bank}=require('./bank')
+const {relay}=require('./video')
+const {randomUUID,randomInt} = require('node:crypto')
+const colors=['Red','Blue','Green']
+// Inventory is display-only. Never relay asset paths or arbitrary mod fields.
+function wandList(input){
+  function list(a,max){
+    if(a&&typeof a==='object'&&!Object.keys(a).length)return []
+    if(!Array.isArray(a)||a.length>max)throw Error()
+    return a
+  }
+  const spells=a=>list(a,512).map(id=>{
+    if(typeof id!=='string'||!/^[-.\w]{1,128}$/.test(id))throw Error()
+    return id
+  })
+  try{
+    const result=list(input,4).map(w=>{
+      const stats={shuffleDeckWhenEmpty:w.stats.shuffleDeckWhenEmpty===true}
+      for(const key of ['inven_slot','manaMax','manaChargeSpeed','reloadTime','actionsPerRound','deckCapacity','fireRateWait','spreadDegrees']){
+        const v=w.stats[key]
+        if(!Number.isFinite(v)||Math.abs(v)>1e9)throw Error()
+        stats[key]=v
+      }
+      if(!Number.isInteger(stats.inven_slot)||stats.inven_slot<0||stats.inven_slot>3)throw Error()
+      return {stats,deck:spells(w.deck),alwaysCast:spells(w.alwaysCast)}
+    }).sort((a,b)=>a.stats.inven_slot-b.stats.inven_slot)
+    if(JSON.stringify(result).length<56000)return result
+  }catch{}
+}
+function shuffle(list){
+  for(let i=list.length-1;i>0;i--){
+    const j=randomInt(i+1)
+    ;[list[i],list[j]]=[list[j],list[i]]
+  }
+  return list
+}
+function distribute(people,count){
+  const teams=shuffle(colors.slice(0,count))
+  shuffle([...people]).forEach((player,i)=>{player.team=teams[i%count]})
+}
+const validSeed=n=>Number.isInteger(n)&&n>=1&&n<=0xffffffff
+function newSeed(value){
+  return value==null||value===0||value===''?randomInt(1,0x100000000):value
+}
+const {WebSocketServer} = require('ws')
+
+function send(ws, data) {
+  if (ws?.readyState !== 1) return
+  if (ws.bufferedAmount > 262144) return ws.terminate()
+  ws.send(JSON.stringify(data))
+}
+function game(event, payload={}) { return {event,payload} }
+const finite = n => Number.isFinite(n) && Math.abs(n)<1e9
+const str = (s,n=48) => typeof s==='string' && s.length<=n && !/[\x00-\x1f]/.test(s)
+function roomRules(mode,input,seed){
+  const coop=mode==='Together'?input:null
+  const gold=input?.gold
+  return {seed,gold:Number.isInteger(gold)&&gold>=0&&gold<=1000000?gold:0,
+    teams:mode!=='Together'&&input?.teams===true,explore:mode!=='Together'&&input?.explore===true,
+    hearts:mode==='Together'&&coop?.hearts!==false,orbs:coop?.orbs===true,shift:coop?.shift===true,steve:coop?.steve===true,
+    perks:['team','all'].includes(coop?.perks)?coop.perks:'off',
+    death:['full_respawn','weak_respawn','end'].includes(coop?.death)?coop.death:mode==='Together'?'weak_respawn':'full_respawn'}
+}
+const material=s=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(s)
+function sanitize({event,payload:p}, userId, mode, rules={}) {
+  if (!p || typeof p!=='object') return
+  if(mode==='Together'&&event==='AngerySteve'&&rules.steve)return game(event,{userId})
+  if(mode==='Together'&&event==='RespawnPenalty'&&rules.death==='weak_respawn')return game(event,{userId,deaths:0})
+  if(event==='PlayerPickup'&&mode==='Together'){
+    if(p.heart&&p.orb)return
+    if(rules.hearts&&typeof p.heart?.hpPerk==='boolean')return game(event,{userId,heart:{hpPerk:p.heart.hpPerk}})
+    const id=p.orb?.id
+    if(rules.orbs&&Number.isInteger(id)&&id>=0&&id<=65535)return game(event,{userId,orb:{id}})
+    return
+  }
+  if(event==='PlayerMove'){
+    const f=p.frames
+    if(!Array.isArray(f)||!f.length||f.length>120)return
+    const last=f.at(-1)
+    if(finite(last?.x)&&finite(last?.y))return game('PlayerPos',{x:last.x,y:last.y,userId})
+  }
+  if(event==='PlayerUpdate'){
+    const q={userId}
+    for(const k of ['curHp','maxHp'])if(finite(p[k]))q[k]=p[k]
+    if(str(p.location,128))q.location=p.location
+    return game(event,q)
+  }
+  if(event==='PlayerDeath')return game(event,{userId,isWin:p.isWin===true})
+  if(event!=='CustomModEvent')return
+  if(mode==='Together'){
+    const q={userId,name:p.name}
+    switch(p.name){
+      case 'TeamPerk':
+        if(!['team','all'].includes(rules.perks)||!material(p.id))return
+        q.id=p.id
+        break
+      case 'FungalShift': {
+        const materials=p.from?.materials
+        if(!rules.shift||!Array.isArray(materials)||!materials.length||materials.length>128||
+          !materials.every(material)||!material(p.to?.material))return
+        q.from={materials}
+        if(material(p.from.name_material))q.from.name_material=p.from.name_material
+        q.to={material:p.to.material}
+        break
+      }
+      case 'CoopSampoPickup': q.orbs=finite(p.orbs)?p.orbs:0;break
+      case 'CoopSampoUnlock': case 'CoopBossFightStart':break
+      case 'PlayerPOI':
+        if(!str(p.message,256)||!finite(p.x)||!finite(p.y))return
+        Object.assign(q,{message:p.message,x:p.x,y:p.y});break
+      default:return
+    }
+    return game(event,q)
+  }
+  const q={name:p.name,userId}
+  if(str(p.team,32))q.team=p.team
+  for(const k of ['x','y','nemesisPoint'])if(finite(p[k]))q[k]=p[k]
+  switch(p.name){
+    case 'NemesisAbility':
+      if(!str(p.ability,80)||!p.ability)return
+      q.ability=p.ability
+      break
+    case 'NemesisEnemy':
+      if(!str(p.file,160)||!/^data\/entities\/animals\/[\w/-]+\.xml$/.test(p.file))return
+      q.file=p.file
+      q.icon=str(p.icon,160)&&/^data\/[\w/-]+\.png$/.test(p.icon)?p.icon:'data/ui_gfx/empty.png'
+      break
+    case 'NemesisKolmisilmaDefeated':
+      if(!finite(p.number))return
+      q.number=p.number
+      break
+    case 'NemesisRespawn': break
+    default:return
+  }
+  return game(event,q)
+}
+function lobby(port=8080,host='127.0.0.1'){
+  const server=http.createServer((req,res)=>res.end('Relay online\n'))
+  const hub=new WebSocketServer({server,path:'/play',maxPayload:65536})
+  const rooms=new Map()
+  const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started}))
+  function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
+  function state(r){
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,started:r.started,rules:r.rules,winner:r.winner,
+      host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
+  }
+  function standings(r,winner){
+    if(r.started&&r.rules.teams&&!r.winner){
+      const alive=new Set([...r.people].filter(p=>!p.out).map(p=>p.team))
+      r.winner=winner||(alive.size===1?[...alive][0]:undefined)
+    }
+    state(r)
+  }
+  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list()})}
+  const timer=setInterval(()=>{for(const w of hub.clients){
+    if(!w.alive){w.terminate();continue}
+    w.alive=false;w.ping()
+  }},25000)
+  server.on('close',()=>clearInterval(timer))
+  hub.on('connection',(w,req)=>{
+    if(req.headers.origin||hub.clients.size>128)return w.close()
+    w.alive=true;w.on('pong',()=>w.alive=true)
+    w.on('error',()=>w.terminate())
+    w.id=randomUUID();w.ready=false
+    const error=message=>send(w,{type:'error',message})
+    send(w,{type:'rooms',rooms:list()})
+    let time=Date.now(),count=0
+    w.on('message',buf=>{
+      if(Date.now()-time>1000){time=Date.now();count=0}
+      if(++count>60)return w.close(1008)
+      let m
+      try{m=JSON.parse(buf)}catch{return}
+      if(!m)return
+      let r=w.room
+      if(!r){
+        if(!['create','join'].includes(m.type)||!str(m.name,24)||!m.name.trim()||!str(m.room,32)||!m.room.trim()||!str(m.password,64))return error('名前・部屋名・パスワードを確認してください')
+        r=rooms.get(m.room)
+        if(m.type==='create'){
+          if(r)return error('同名の部屋があります')
+          if(m.mode==='NAP')m.mode='Nemesis'
+          if(!['Together','Nemesis'].includes(m.mode))return error('モードを選択してください')
+          const seed=newSeed(m.rules?.seed)
+          if(!validSeed(seed))return error('シードは 1 ～ 4294967295 の整数にしてください')
+          r={name:m.room,mode:m.mode,host:w,people:new Set(),started:false,password:m.password}
+          r.rules=roomRules(r.mode,m.rules,seed)
+          if(m.rules?.gold!=null&&m.rules.gold!==r.rules.gold)return error('初期ゴールドの範囲外です')
+          if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
+          rooms.set(m.room,r)
+        }
+        if(!r||r.password!==m.password)return error('部屋名またはパスワードが違います')
+        if(r.started||r.people.size>=8)return error('開始済みまたは満員です')
+        if([...r.people].some(v=>v.nick===m.name))return error('別のプレイヤー名を選んでください')
+        if(r.rules.teams){
+          const size=color=>[...r.people].filter(p=>p.team===color).length
+          w.team=colors.slice(0,r.teamCount||3).sort((a,b)=>size(a)-size(b))[0]
+        }
+        w.room=r;w.nick=m.name;r.people.add(w);state(r);refresh();return
+      }
+      if(['switchTeam','assignTeam','shuffleTeams'].includes(m.type)){
+        if(w!==r.host)return error('チームを変更できるのはホストだけです')
+        if(r.started||!r.rules.teams)return error('チーム戦の開始前にのみ変更できます')
+        if(m.type==='shuffleTeams'){
+          if(![2,3].includes(m.count)||m.count>r.people.size)return error('チーム数以上の参加者が必要です')
+          r.teamCount=m.count
+          distribute(r.people,m.count)
+        }else{
+          const target=[...r.people].find(p=>p.id===m.userId)
+          if(!target||!colors.includes(m.team))return error('参加者とチームを指定してください')
+          target.team=m.team
+          if(m.team==='Green')r.teamCount=3
+        }
+        state(r);return
+      }
+      if(m.type==='disableGold'&&r.host===w&&!r.started&&r.rules.gold){
+        r.rules.gold=0;state(r)
+      }
+      if(m.type==='ready'){
+        const seed=Number.isSafeInteger(m.seed)?m.seed:null
+        if(r.mode==='Nemesis'&&m.value===true&&m.nap!==true){
+          if(w.ready){w.ready=false;state(r)}
+          return error('NAP が必要です。Ember 0.9 で入室して新規ゲームを開始してください')
+        }
+        if((r.rules.teams||r.rules.explore)&&m.value===true&&m.plus!==5){
+          if(w.ready){w.ready=false;state(r)}
+          return error('全員の Ember と Noita Together を統合版 0.8 に更新してください')
+        }
+        const ready=m.value===true&&r.rules.seed===seed
+        if(w.ready!==ready||w.seed!==seed){w.ready=ready;w.seed=seed;state(r)}
+      }
+      if(m.type==='start'&&w!==r.host)return error('ホストのみ開始できます')
+      if(m.type==='start'&&w===r.host&&!r.started){
+        if(r.rules.teams&&new Set([...r.people].map(p=>p.team)).size<2)return error('2チーム以上に分けてください')
+        if([...r.people].some(v=>!v.ready))return error('全員のMOD接続を待ってください')
+        r.started=true;state(r);refresh()
+      }
+      if(m.type==='chat'&&str(m.message,180)&&m.message.trim())broadcast(r,{type:'chat',name:w.nick,message:m.message})
+      relay(r,w,m,send)
+      if(m.type==='wands'&&r.started&&w.ready){
+        const data=wandList(m.data)
+        if(data)w.wands=data
+        return
+      }
+      if(m.type==='inspect'&&r.started&&w.ready){
+        const target=[...r.people].find(p=>p.id===m.id)
+        if(!target||target===w)return
+        const allowed=r.mode==='Together'||w.out||(r.rules.teams&&w.team&&w.team===target.team)
+        send(w,{type:'inspection',id:target.id,denied:!allowed,data:allowed?target.wands:undefined})
+        return
+      }
+      if(m.type==='game'&&r.started&&w.ready){
+        if(r.bank)bank(r,w,m,send)
+        const data=sanitize(m,w.id,r.mode,r.rules)
+        if(!data)return
+        if(r.mode!=='Together'&&!r.rules.teams&&!r.rules.explore&&data.event==='PlayerDeath'&&!data.payload.isWin){
+          w.out=true
+          state(r)
+        }
+        if(r.mode!=='Together'&&(r.rules.teams||r.rules.explore)){
+          if(data.event==='PlayerDeath'){
+            if(w.out)return
+            if(!data.payload.isWin)w.out=true
+            if(!r.rules.teams)broadcast(r,{type:'game',...data},w)
+            standings(r,data.payload.isWin?w.team:undefined)
+            return
+          }
+          if(data.event==='PlayerUpdate'&&w.out)data.payload.curHp=0
+          if(data.event==='CustomModEvent'){
+            if(w.out||r.winner)return
+            delete data.payload.team
+            const attack=['NemesisEnemy','NemesisAbility'].includes(data.payload.name)
+            for(const peer of r.people){
+              if(peer===w||peer.out||(attack&&w.team&&peer.team===w.team))continue
+              send(peer,{type:'game',...data})
+            }
+            return
+          }
+        }
+        broadcast(r,{type:'game',...data},w)
+      }
+    })
+    w.on('close',()=>{
+      const r=w.room
+      if(!r)return
+      r.people.delete(w)
+      if(!r.people.size)rooms.delete(r.name)
+      else {if(r.host===w)r.host=r.people.values().next().value;standings(r)}
+      refresh()
+    })
+  })
+  return server.listen(port,host)
+}
+module.exports={lobby,game,send,sanitize,roomRules,validSeed,newSeed,distribute,wandList}
+if(require.main===module)lobby(Number(process.env.PORT||8080),process.env.HOST||'127.0.0.1')
+

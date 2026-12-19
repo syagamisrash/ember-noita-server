@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: ember-noita-relay
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /
+    autoDeployTrigger: "off"
+
