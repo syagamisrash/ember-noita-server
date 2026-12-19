@@ -58,6 +58,7 @@ function roomRules(mode,input,seed){
   const gold=input?.gold
   return {seed,gold:Number.isInteger(gold)&&gold>=0&&gold<=1000000?gold:0,
     teams:mode!=='Together'&&input?.teams===true,explore:mode!=='Together'&&input?.explore===true,
+    noTeleport:mode!=='Together'&&input?.noTeleport===true,
     hearts:mode==='Together'&&coop?.hearts!==false,orbs:coop?.orbs===true,shift:coop?.shift===true,steve:coop?.steve===true,
     perks:['team','all'].includes(coop?.perks)?coop.perks:'off',
     death:['full_respawn','weak_respawn','end'].includes(coop?.death)?coop.death:mode==='Together'?'weak_respawn':'full_respawn'}
@@ -152,7 +153,7 @@ function lobby(port=8080,host='127.0.0.1'){
     }
     state(r)
   }
-  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list()})}
+  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),teleportRules:true})}
   const timer=setInterval(()=>{for(const w of hub.clients){
     if(!w.alive){w.terminate();continue}
     w.alive=false;w.ping()
@@ -164,7 +165,7 @@ function lobby(port=8080,host='127.0.0.1'){
     w.on('error',()=>w.terminate())
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list()})
+    send(w,{type:'rooms',rooms:list(),teleportRules:true})
     let time=Date.now(),count=0
     w.on('message',buf=>{
       if(Date.now()-time>1000){time=Date.now();count=0}
@@ -237,6 +238,10 @@ function lobby(port=8080,host='127.0.0.1'){
         else if(Number.isInteger(m.round)&&m.round<r.round)return
         else if(r.round>1)return error('次の試合にはEmber 0.14以降が必要です')
         const seed=Number.isSafeInteger(m.seed)?m.seed:null
+        if(r.mode==='Nemesis'&&m.value===true&&m.noTeleport!==r.rules.noTeleport){
+          if(w.ready){w.ready=false;state(r)}
+          return error('テレポート設定が一致しません。Emberと統合MODを0.15に更新し、新規ゲームを開始してください')
+        }
         if(r.mode==='Nemesis'&&m.value===true&&m.nap!==true){
           if(w.ready){w.ready=false;state(r)}
           return error('NAP が必要です。Ember 0.9 で入室して新規ゲームを開始してください')
