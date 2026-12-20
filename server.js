@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.15.2'
+const VERSION='0.16'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -100,6 +100,8 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
   if(event==='PlayerUpdate'){
     const q={userId}
     for(const k of ['curHp','maxHp'])if(finite(p[k]))q[k]=p[k]
+    if(Number.isInteger(p.ng)&&p.ng>=0&&p.ng<=1000000)q.ng=p.ng
+    if(p.stock===0||p.stock===1)q.stock=p.stock
     if(str(p.location,128))q.location=p.location
     return game(event,q)
   }
@@ -308,7 +310,7 @@ function lobby(port=8080,host='127.0.0.1'){
             standings(r,data.payload.isWin?w.team:undefined)
             return
           }
-          if(data.event==='PlayerUpdate'&&w.out)data.payload.curHp=0
+          if(data.event==='PlayerUpdate'&&w.out){data.payload.curHp=0;data.payload.stock=0}
           if(data.event==='CustomModEvent'){
             if(w.out||r.winner)return
             delete data.payload.team
