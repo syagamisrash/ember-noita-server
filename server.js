@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.18'
+const VERSION='0.19'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -80,6 +80,13 @@ function roomRules(mode,input,seed){
     death:['full_respawn','weak_respawn','end'].includes(coop?.death)?coop.death:mode==='Together'?'weak_respawn':'full_respawn'}
 }
 const material=s=>typeof s==='string'&&/^[a-zA-Z0-9_-]{1,96}$/.test(s)
+// Public ghost appearance only. Never forward arbitrary asset paths or inventory.
+function ghostWand(a){
+  if(!Array.isArray(a)||a.length!==6||typeof a[0]!=='string'||!(/^[wi]_[a-zA-Z0-9_-]{1,64}$/).test(a[0]))return
+  const [key,r,sx,sy,x,y]=a
+  if(![r,sx,sy,x,y].every(finite)||Math.abs(x)>128||Math.abs(y)>128||Math.abs(r)>100)return
+  return [key,r,sx<0?-1:1,sy<0?-1:1,x,y]
+}
 function sanitize({event,payload:p}, userId, mode, rules={}) {
   if (!p || typeof p!=='object') return
   if(mode==='Together'&&event==='AngerySteve'&&rules.steve)return game(event,{userId})
@@ -97,7 +104,7 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
     const frames=[]
     for(const v of f.slice(-15)){
       if(!finite(v?.x)||!finite(v?.y))return
-      frames.push({x:v.x,y:v.y,scaleX:v.scaleX===-1?-1:1,armScaleY:v.armScaleY===-1?-1:1,
+      frames.push({x:v.x,y:v.y,wand:ghostWand(v.wand),scaleX:v.scaleX===-1?-1:1,armScaleY:v.armScaleY===-1?-1:1,
         armR:finite(v.armR)?v.armR:0,anim:Number.isInteger(v.anim)&&v.anim>0&&v.anim<64?v.anim:1,
         held:Number.isInteger(v.held)&&v.held>=0&&v.held<=7?v.held:-1})
     }
