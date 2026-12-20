@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.19'
+const VERSION='0.20'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -31,7 +31,7 @@ function wandList(input){
     return id
   })
   try{
-    const result=list(input,4).map(w=>{
+    const result=list(Array.isArray(input)?input.slice(0,4):input,4).map(w=>{
       const stats={shuffleDeckWhenEmpty:w.stats.shuffleDeckWhenEmpty===true}
       for(const key of ['inven_slot','manaMax','manaChargeSpeed','reloadTime','actionsPerRound','deckCapacity','fireRateWait','spreadDegrees']){
         const v=w.stats[key]
@@ -175,13 +175,18 @@ function lobby(port=8080,host='127.0.0.1'){
   const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
   function state(r){
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,
+    if(r.winner&&r.stats&&!r.results){
+      r.results=[...r.stats.values()].map(({id,name,team,enemies,np,items})=>({
+        id,name,team,enemies,np,items:[...items].map(([key,count])=>({key,count}))
+      }))
+    }
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function standings(r,winner){
-    if(r.started&&r.rules.teams&&!r.winner){
-      const alive=new Set([...r.people].filter(p=>!p.out).map(p=>p.team))
-      r.winner=winner||(alive.size===1?[...alive][0]:undefined)
+    if(r.started&&r.mode==='Nemesis'&&!r.winner){
+      const alive=new Set([...r.people].filter(p=>!p.out).map(p=>r.rules.teams?p.team:p.id))
+      r.winner=winner||(alive.size===1&&r.stats.size>1?[...alive][0]:!alive.size?'draw':undefined)
     }
     state(r)
   }
@@ -274,11 +279,11 @@ function lobby(port=8080,host='127.0.0.1'){
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
         r.round++
         r.started=false
-        r.winner=undefined; r.finish=undefined
+        r.winner=undefined; r.finish=undefined; r.stats=r.results=undefined
         if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
         for(const p of r.people){
           Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,perks:undefined,share:false,receive:false,
-            watch:null,watchUntil:0,clipLeft:0,clipUntil:0,lastReplay:0,lastLive:0})
+            captureState:null,watch:null,watchUntil:0,clipLeft:0,clipUntil:0,lastReplay:0,lastLive:0})
         }
         state(r);refresh();return
       }
@@ -325,6 +330,9 @@ function lobby(port=8080,host='127.0.0.1'){
       if(m.type==='start'&&w===r.host&&!r.started){
         if(r.rules.teams&&new Set([...r.people].map(p=>p.team)).size<2)return error('2チーム以上に分けてください')
         if([...r.people].some(v=>!v.ready))return error('全員のMOD接続を待ってください')
+        if(r.mode==='Nemesis')r.stats=new Map([...r.people].map(p=>[p.id,{
+          id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
+        }]))
         r.started=true;state(r);refresh()
       }
       if(m.type==='chat'&&str(m.message,180)&&m.message.trim())broadcast(r,{type:'chat',name:w.nick,message:m.message})
@@ -342,6 +350,11 @@ function lobby(port=8080,host='127.0.0.1'){
         send(w,{type:'inspection',id:target.id,denied:!allowed,data:allowed?target.wands:undefined,perks:allowed?target.perks:undefined})
         return
       }
+      if(m.type==='earned'&&r.started&&w.ready&&r.stats&&!r.winner&&!w.out&&m.round===r.round){
+        const row=r.stats.get(w.id)
+        if(Number.isSafeInteger(m.np)&&m.np>=0&&m.np<=2147483647)row.np=Math.max(row.np,m.np)
+        return
+      }
       if(m.type==='game'&&r.started&&w.ready){
         if(r.bank)bank(r,w,m,send)
         const data=sanitize(m,w.id,r.mode,r.rules)
@@ -351,21 +364,24 @@ function lobby(port=8080,host='127.0.0.1'){
           r.winner=r.rules.teams?w.team:w.id
           state(r)
         }
-        if(r.mode!=='Together'&&!r.rules.teams&&!r.rules.explore&&data.event==='PlayerDeath'&&!data.payload.isWin){
-          w.out=true
-          state(r)
-        }
-        if(r.mode!=='Together'&&(r.rules.teams||r.rules.explore)){
+        if(r.mode==='Nemesis'){
           if(data.event==='PlayerDeath'){
             if(w.out)return
             if(!data.payload.isWin)w.out=true
             if(!r.rules.teams)broadcast(r,{type:'game',...data},w)
-            standings(r,data.payload.isWin?w.team:undefined)
+            standings(r,data.payload.isWin?(r.rules.teams?w.team:w.id):undefined)
             return
           }
           if(data.event==='PlayerUpdate'&&w.out){data.payload.curHp=0;data.payload.stock=0}
           if(data.event==='CustomModEvent'){
             if(w.out||r.winner)return
+            const row=r.stats.get(w.id)
+            if(data.payload.name==='NemesisEnemy')row.enemies++
+            if(data.payload.name==='NemesisAbility'){
+              const key=data.payload.ability
+              if(!/^[A-Za-z0-9_-]{1,64}$/.test(key))return
+              if(row.items.has(key)||row.items.size<64)row.items.set(key,(row.items.get(key)||0)+1)
+            }
             delete data.payload.team
             const attack=['NemesisEnemy','NemesisAbility'].includes(data.payload.name)
             for(const peer of r.people){

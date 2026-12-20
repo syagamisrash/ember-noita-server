@@ -30,6 +30,7 @@ function relay(r,w,m,send,now=Date.now()){
     if(!w.receive)w.watch=null
   }
   if(!w.ready)return
+  if(m.type==='captureState'&&['ok','failed','foreground'].includes(m.state))w.captureState=m.state
   if(m.type==='game'&&w.share&&death(m)){
     w.clipUntil=now+7500;w.clipLeft=25
   }
@@ -37,8 +38,10 @@ function relay(r,w,m,send,now=Date.now()){
     const target=[...r.people].find(p=>p.id===m.id&&p!==w&&p.share&&p.ready)
     w.watch=target?.id;w.watchUntil=now+1100
     if(target)send(target,{type:'demand'})
+    send(w,{type:'captureState',id:m.id,state:target?(target.captureState||'waiting'):'offline'})
   }
   if(m.type!=='video'||!w.share||!jpeg(m.data))return
+  w.captureState='ok'
   const replay=m.replay===true
   const tick=replay?'lastReplay':'lastLive'
   if(now-w[tick]<125)return
