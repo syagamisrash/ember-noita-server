@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.16'
+const VERSION='0.17'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -161,7 +161,7 @@ function lobby(port=8080,host='127.0.0.1'){
   const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
   function state(r){
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function standings(r,winner){
@@ -228,7 +228,7 @@ function lobby(port=8080,host='127.0.0.1'){
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
         r.round++
         r.started=false
-        r.winner=undefined
+        r.winner=undefined; r.finish=undefined
         if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
         for(const p of r.people){
           Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,perks:undefined,share:false,receive:false,
@@ -298,6 +298,11 @@ function lobby(port=8080,host='127.0.0.1'){
         if(r.bank)bank(r,w,m,send)
         const data=sanitize(m,w.id,r.mode,r.rules)
         if(!data)return
+        if(r.mode==='Nemesis'&&!w.out&&!r.winner&&data.event==='PlayerUpdate'&&data.payload.ng>=2){
+          r.finish={id:w.id,name:w.nick,team:w.team}
+          r.winner=r.rules.teams?w.team:w.id
+          state(r)
+        }
         if(r.mode!=='Together'&&!r.rules.teams&&!r.rules.explore&&data.event==='PlayerDeath'&&!data.payload.isWin){
           w.out=true
           state(r)
