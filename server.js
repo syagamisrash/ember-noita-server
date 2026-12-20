@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.17'
+const VERSION='0.18'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -94,8 +94,15 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
   if(event==='PlayerMove'){
     const f=p.frames
     if(!Array.isArray(f)||!f.length||f.length>120)return
-    const last=f.at(-1)
-    if(finite(last?.x)&&finite(last?.y))return game('PlayerPos',{x:last.x,y:last.y,userId})
+    const frames=[]
+    for(const v of f.slice(-15)){
+      if(!finite(v?.x)||!finite(v?.y))return
+      frames.push({x:v.x,y:v.y,scaleX:v.scaleX===-1?-1:1,armScaleY:v.armScaleY===-1?-1:1,
+        armR:finite(v.armR)?v.armR:0,anim:Number.isInteger(v.anim)&&v.anim>0&&v.anim<64?v.anim:1,
+        held:Number.isInteger(v.held)&&v.held>=0&&v.held<=7?v.held:-1})
+    }
+    const {x,y}=frames.at(-1)
+    return game('PlayerPos',{x,y,userId,frames})
   }
   if(event==='PlayerUpdate'){
     const q={userId}
@@ -171,8 +178,39 @@ function lobby(port=8080,host='127.0.0.1'){
     }
     state(r)
   }
+  // Keep one fixed-value transfer per sender. The wallet lives in Noita.
+  function gift(r,w,m){
+    const valid=(a,b)=>r.mode==='Nemesis'&&r.started&&r.rules.teams&&!r.winner&&a!==b&&
+      a.ready&&b?.ready&&a.gifts&&b.gifts&&!a.out&&!b.out&&a.team&&a.team===b.team&&r.people.has(b)
+    const reply=(p,action,id,name)=>send(p,{type:'gift',action,id,name,round:r.round})
+    if(m.action==='request'){
+      const target=[...r.people].find(p=>p.id===m.target)
+      if(w.gift||!valid(w,target)||Date.now()-w.lastGift<800)return reply(w,'blocked')
+      w.lastGift=Date.now()
+      w.gift={target,id:randomUUID(),stage:'debit'}
+      reply(w,'debit',w.gift.id,target.nick)
+      return
+    }
+    if(typeof m.id!=='string')return
+    const sender=[...r.people].find(p=>p.gift?.id===m.id)
+    if(!sender)return
+    const g=sender.gift
+    if(g.stage==='debit'&&w===sender&&m.action==='debited'){
+      if(m.ok!==true){sender.gift=null;return}
+      if(!valid(sender,g.target)){sender.gift=null;return reply(sender,'refund',g.id)}
+      g.stage='credit'
+      reply(g.target,'credit',g.id,sender.nick)
+    }else if(g.stage==='credit'&&w===g.target&&m.action==='credited'){
+      sender.gift=null
+      reply(sender,m.ok===true?'sent':'refund',g.id,w.nick)
+    }
+  }
   function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),teleportRules:true})}
   const timer=setInterval(()=>{for(const w of hub.clients){
+    if(w.gift&&Date.now()-w.lastGift>15000){
+      w.gift=null
+      send(w,{type:'notice',message:'送金結果を確認できません。相手の残高を確認してください。'})
+    }
     if(!w.alive){w.terminate();continue}
     w.alive=false;w.ping()
   }},25000)
@@ -224,6 +262,7 @@ function lobby(port=8080,host='127.0.0.1'){
         if(w!==r.host)return error('次のラン・試合を準備できるのはホストだけです')
         if(!r.started||m.round!==r.round)return error('この操作は現在のプレイ中のみ有効です')
         if([...r.people].some(p=>!p.supportsRounds))return error('全員のEmberを0.14以降に更新してください')
+        if([...r.people].some(p=>p.gift))return error('送金処理中です。完了後に再試行してください')
         const old=r.rules.seed
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
         r.round++
@@ -272,6 +311,7 @@ function lobby(port=8080,host='127.0.0.1'){
           return error('全員の Ember と Noita Together を統合版 0.8 に更新してください')
         }
         const ready=m.value===true&&r.rules.seed===seed
+        w.gifts=ready&&m.gifts===true
         if(w.ready!==ready||w.seed!==seed){w.ready=ready;w.seed=seed;state(r)}
       }
       if(m.type==='start'&&w!==r.host)return error('ホストのみ開始できます')
@@ -281,6 +321,7 @@ function lobby(port=8080,host='127.0.0.1'){
         r.started=true;state(r);refresh()
       }
       if(m.type==='chat'&&str(m.message,180)&&m.message.trim())broadcast(r,{type:'chat',name:w.nick,message:m.message})
+      if(m.type==='gift'&&m.round===r.round)return gift(r,w,m)
       relay(r,w,m,send)
       if(m.type==='wands'&&r.started&&w.ready){
         const data=wandList(m.data)
@@ -334,8 +375,15 @@ function lobby(port=8080,host='127.0.0.1'){
       const r=w.room
       if(!r)return
       r.people.delete(w)
-      if(!r.people.size)rooms.delete(r.name)
-      else {if(r.host===w)r.host=r.people.values().next().value;standings(r)}
+      if(r.host===w){
+        rooms.delete(r.name)
+        for(const p of r.people){
+          Object.assign(p,{room:null,team:undefined,ready:false,seed:null,out:false,wands:undefined,perks:undefined,
+            share:false,receive:false,watch:null,clipLeft:0,clipUntil:0,gift:null})
+          send(p,{type:'roomClosed'})
+        }
+        r.people.clear()
+      }else standings(r)
       refresh()
     })
   })

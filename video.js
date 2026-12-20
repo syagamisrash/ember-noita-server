@@ -35,7 +35,7 @@ function relay(r,w,m,send,now=Date.now()){
   }
   if(m.type==='watch'&&w.receive){
     const target=[...r.people].find(p=>p.id===m.id&&p!==w&&p.share&&p.ready)
-    w.watch=target?.id;w.watchUntil=now+700
+    w.watch=target?.id;w.watchUntil=now+1100
     if(target)send(target,{type:'demand'})
   }
   if(m.type!=='video'||!w.share||!jpeg(m.data))return
