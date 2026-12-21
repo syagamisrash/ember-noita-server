@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.20'
+const VERSION='0.21'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -180,8 +180,13 @@ function lobby(port=8080,host='127.0.0.1'){
         id,name,team,enemies,np,items:[...items].map(([key,count])=>({key,count}))
       }))
     }
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
+  }
+  function returnToLobby(p,kicked=false){
+    Object.assign(p,{room:null,id:randomUUID(),team:undefined,ready:false,seed:null,out:false,wands:undefined,perks:undefined,
+      share:false,receive:false,watch:null,clipLeft:0,clipUntil:0,gift:null,gifts:false,captureState:null,supportsRounds:false})
+    send(p,{type:'roomClosed',kicked})
   }
   function standings(r,winner){
     if(r.started&&r.mode==='Nemesis'&&!r.winner){
@@ -254,7 +259,7 @@ function lobby(port=8080,host='127.0.0.1'){
           if(!['Together','Nemesis'].includes(m.mode))return error('モードを選択してください')
           const seed=newSeed(m.rules?.seed)
           if(!validSeed(seed))return error('シードは 1 ～ 4294967295 の整数にしてください')
-          r={name:m.room,mode:m.mode,host:w,people:new Set(),started:false,password:m.password,round:1}
+          r={name:m.room,mode:m.mode,host:w,people:new Set(),started:false,password:m.password,round:1,revision:0}
           r.rules=roomRules(r.mode,m.rules,seed)
           if(m.rules?.gold!=null&&m.rules.gold!==r.rules.gold)return error('初期ゴールドの範囲外です')
           if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
@@ -262,13 +267,40 @@ function lobby(port=8080,host='127.0.0.1'){
         }
         if(!r||r.password!==m.password)return error('部屋名またはパスワードが違います')
         if(r.round>1&&!m.supportsRounds)return error('連戦中の部屋にはEmber 0.14以降で参加してください')
-        if(r.started||r.people.size>=8)return error('開始済みまたは満員です')
+        if(r.started)return error('プレイ中は入室できません。次のランの待機中に参加してください')
+        if(r.people.size>=8)return error('満員です')
         if([...r.people].some(v=>v.nick===m.name))return error('別のプレイヤー名を選んでください')
         if(r.rules.teams){
           const size=color=>[...r.people].filter(p=>p.team===color).length
           w.team=colors.slice(0,r.teamCount||3).sort((a,b)=>size(a)-size(b))[0]
         }
         w.room=r;w.nick=m.name;r.people.add(w);state(r);refresh();return
+      }
+      if(m.type==='kick'||m.type==='updateRules'){
+        if(w!==r.host)return error('ホスト専用の操作です')
+        if(m.round!==r.round)return error('ランが変わりました')
+        const people=[...r.people]
+        if(m.type==='kick'){
+          const target=people.find(p=>p.id===m.userId)
+          if(!target||target===w)return error('他の参加者を選択してください')
+          if(target.gift||people.some(p=>p.gift?.target===target))return error('送金完了後に再試行してください')
+          r.people.delete(target)
+          returnToLobby(target,true)
+          standings(r);refresh();return
+        }
+        if(r.started||m.revision!==r.revision)return error('待機中の最新の設定を開いてください')
+        if(!m.rules||typeof m.rules!=='object'||Array.isArray(m.rules))return error('設定が無効です')
+        const input={...r.rules,...m.rules}
+        const rules=roomRules(r.mode,input,newSeed(input.seed))
+        if(!validSeed(rules.seed)||rules.gold!==input.gold)return error('初期ゴールドまたはシードが無効です')
+        if(rules.teams!==r.rules.teams){
+          r.teamCount=2
+          if(rules.teams)distribute(r.people,2)
+          else for(const p of people)p.team=undefined
+        }
+        r.rules=rules;r.revision++
+        for(const p of people)p.ready=false
+        state(r);refresh();return
       }
       if(m.type==='nextRound'){
         if(w!==r.host)return error('次のラン・試合を準備できるのはホストだけです')
@@ -277,7 +309,7 @@ function lobby(port=8080,host='127.0.0.1'){
         if([...r.people].some(p=>p.gift))return error('送金処理中です。完了後に再試行してください')
         const old=r.rules.seed
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
-        r.round++
+        r.round++;r.revision=0
         r.started=false
         r.winner=undefined; r.finish=undefined; r.stats=r.results=undefined
         if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
@@ -306,6 +338,8 @@ function lobby(port=8080,host='127.0.0.1'){
         r.rules.gold=0;state(r)
       }
       if(m.type==='ready'){
+        if(r.revision&&m.revision==null)return error('設定変更後の参加にはEmber 0.21以降が必要です')
+        if((m.revision??0)!==r.revision)return
         if(m.round===r.round)w.supportsRounds=true
         else if(Number.isInteger(m.round)&&m.round<r.round)return
         else if(r.round>1)return error('次の試合にはEmber 0.14以降が必要です')
@@ -400,11 +434,7 @@ function lobby(port=8080,host='127.0.0.1'){
       r.people.delete(w)
       if(r.host===w){
         rooms.delete(r.name)
-        for(const p of r.people){
-          Object.assign(p,{room:null,team:undefined,ready:false,seed:null,out:false,wands:undefined,perks:undefined,
-            share:false,receive:false,watch:null,clipLeft:0,clipUntil:0,gift:null})
-          send(p,{type:'roomClosed'})
-        }
+        for(const p of r.people)returnToLobby(p)
         r.people.clear()
       }else standings(r)
       refresh()
