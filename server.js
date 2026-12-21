@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.21'
+const VERSION='0.22'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -168,7 +168,7 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
   }
   return game(event,q)
 }
-function lobby(port=8080,host='127.0.0.1'){
+function lobby(port=8080,host='127.0.0.1',graceMs=600000){
   const server=http.createServer((req,res)=>res.end('Relay online\n'))
   const hub=new WebSocketServer({server,path:'/play',maxPayload:65536})
   const rooms=new Map()
@@ -181,10 +181,11 @@ function lobby(port=8080,host='127.0.0.1'){
       }))
     }
     for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
-      host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
+      host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,offline:!!w.offline,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function returnToLobby(p,kicked=false){
-    Object.assign(p,{room:null,id:randomUUID(),team:undefined,ready:false,seed:null,out:false,wands:undefined,perks:undefined,
+    clearTimeout(p.expiry)
+    Object.assign(p,{ticket:null,room:null,id:randomUUID(),team:undefined,ready:false,seed:null,out:false,wands:undefined,perks:undefined,
       share:false,receive:false,watch:null,clipLeft:0,clipUntil:0,gift:null,gifts:false,captureState:null,supportsRounds:false})
     send(p,{type:'roomClosed',kicked})
   }
@@ -222,7 +223,31 @@ function lobby(port=8080,host='127.0.0.1'){
       reply(sender,m.ok===true?'sent':'refund',g.id,w.nick)
     }
   }
-  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),teleportRules:true})}
+  function depart(r,p){
+    clearTimeout(p.expiry)
+    if(!r.people.delete(p))return
+    p.room=null;p.ticket=null
+    if(r.host===p){
+      rooms.delete(r.name)
+      for(const peer of r.people)returnToLobby(peer)
+      r.people.clear()
+    }else standings(r)
+    refresh()
+  }
+  function replaceSeat(r,old,next){
+    r.people=new Set([...r.people].map(p=>p===old?next:p))
+    if(r.host===old)r.host=next
+    for(const p of r.people)if(p.gift?.target===old&&p.gift.stage==='credit'){
+      p.gift=null
+      send(p,{type:'notice',message:'送金中に相手が切断しました。残高をご確認ください。'})
+    }
+    old.room=null
+  }
+  function identity(p){
+    const {id,nick,team,out,ticket,room,supportsRounds,lastGift}=p
+    return {id,nick,team,out,ticket,room,supportsRounds,lastGift,ready:false}
+  }
+  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),resumeSupported:true,teleportRules:true})}
   const timer=setInterval(()=>{for(const w of hub.clients){
     if(w.gift&&Date.now()-w.lastGift>15000){
       w.gift=null
@@ -238,7 +263,7 @@ function lobby(port=8080,host='127.0.0.1'){
     w.on('error',()=>w.terminate())
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list(),teleportRules:true})
+    send(w,{type:'rooms',rooms:list(),resumeSupported:true,teleportRules:true})
     // Older clients omit the version but can already display notices.
     const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
     if(notice)send(w,notice)
@@ -251,6 +276,17 @@ function lobby(port=8080,host='127.0.0.1'){
       if(!m)return
       let r=w.room
       if(!r){
+        if(m.type==='resume'){
+          const room=rooms.get(m.room)
+          const seat=room?.started&&typeof m.ticket==='string'&&m.ticket.length===36&&
+            [...room.people].find(p=>p.ticket===m.ticket)
+          if(!seat)return send(w,{type:'resumeFailed'})
+          if(!seat.offline)return send(w,{type:'resumeBusy'})
+          clearTimeout(seat.expiry)
+          Object.assign(w,identity(seat))
+          replaceSeat(room,seat,w)
+          state(room);return
+        }
         if(!['create','join'].includes(m.type)||!str(m.name,24)||!m.name.trim()||!str(m.room,32)||!m.room.trim()||!str(m.password,64))return error('名前・部屋名・パスワードを確認してください')
         r=rooms.get(m.room)
         if(m.type==='create'){
@@ -276,6 +312,7 @@ function lobby(port=8080,host='127.0.0.1'){
         }
         w.room=r;w.nick=m.name;r.people.add(w);state(r);refresh();return
       }
+      if(m.type==='leave'){depart(r,w);return}
       if(m.type==='kick'||m.type==='updateRules'){
         if(w!==r.host)return error('ホスト専用の操作です')
         if(m.round!==r.round)return error('ランが変わりました')
@@ -309,6 +346,10 @@ function lobby(port=8080,host='127.0.0.1'){
         if([...r.people].some(p=>p.gift))return error('送金処理中です。完了後に再試行してください')
         const old=r.rules.seed
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
+        for(const p of r.people){
+          if(p.offline){clearTimeout(p.expiry);r.people.delete(p)}
+          p.ticket=null
+        }
         r.round++;r.revision=0
         r.started=false
         r.winner=undefined; r.finish=undefined; r.stats=r.results=undefined
@@ -357,6 +398,7 @@ function lobby(port=8080,host='127.0.0.1'){
           return error('全員の Ember と Noita Together を統合版 0.8 に更新してください')
         }
         const ready=m.value===true&&r.rules.seed===seed
+        w.canResume=m.canResume===true
         w.gifts=ready&&m.gifts===true
         if(w.ready!==ready||w.seed!==seed){w.ready=ready;w.seed=seed;state(r)}
       }
@@ -367,7 +409,12 @@ function lobby(port=8080,host='127.0.0.1'){
         if(r.mode==='Nemesis')r.stats=new Map([...r.people].map(p=>[p.id,{
           id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
         }]))
-        r.started=true;state(r);refresh()
+        r.started=true
+        for(const p of r.people)if(p.canResume){
+          p.ticket=randomUUID()
+          send(p,{type:'resumeTicket',room:r.name,ticket:p.ticket})
+        }
+        state(r);refresh()
       }
       if(m.type==='chat'&&str(m.message,180)&&m.message.trim())broadcast(r,{type:'chat',name:w.nick,message:m.message})
       if(m.type==='gift'&&m.round===r.round)return gift(r,w,m)
@@ -431,13 +478,12 @@ function lobby(port=8080,host='127.0.0.1'){
     w.on('close',()=>{
       const r=w.room
       if(!r)return
-      r.people.delete(w)
-      if(r.host===w){
-        rooms.delete(r.name)
-        for(const p of r.people)returnToLobby(p)
-        r.people.clear()
-      }else standings(r)
-      refresh()
+      if(!r.started||!w.ticket)return depart(r,w)
+      const seat={...identity(w),offline:true,readyState:3}
+      replaceSeat(r,w,seat)
+      seat.expiry=setTimeout(()=>depart(r,seat),graceMs)
+      seat.expiry.unref()
+      state(r)
     })
   })
   return server.listen(port,host)
