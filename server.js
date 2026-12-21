@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.22'
+const VERSION='0.23'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -244,10 +244,15 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
     old.room=null
   }
   function identity(p){
-    const {id,nick,team,out,ticket,room,supportsRounds,lastGift}=p
-    return {id,nick,team,out,ticket,room,supportsRounds,lastGift,ready:false}
+    const {id,nick,team,out,ticket,room,supportsRounds,lastGift,waitingResume}=p
+    return {id,nick,team,out,ticket,room,supportsRounds,lastGift,waitingResume,ready:false}
   }
-  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),resumeSupported:true,teleportRules:true})}
+  function reserveWaiting(p){
+    if(!p.waitingResume)return
+    p.ticket=randomUUID()
+    send(p,{type:'waitingTicket',room:p.room.name,ticket:p.ticket})
+  }
+  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true})}
   const timer=setInterval(()=>{for(const w of hub.clients){
     if(w.gift&&Date.now()-w.lastGift>15000){
       w.gift=null
@@ -263,7 +268,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
     w.on('error',()=>w.terminate())
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list(),resumeSupported:true,teleportRules:true})
+    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true})
     // Older clients omit the version but can already display notices.
     const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
     if(notice)send(w,notice)
@@ -274,11 +279,15 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
       let m
       try{m=JSON.parse(buf)}catch{return}
       if(!m)return
+      if(m.type==='heartbeat'){
+        w.alive=true
+        return send(w,{type:'heartbeat'})
+      }
       let r=w.room
       if(!r){
         if(m.type==='resume'){
           const room=rooms.get(m.room)
-          const seat=room?.started&&typeof m.ticket==='string'&&m.ticket.length===36&&
+          const seat=room&&typeof m.ticket==='string'&&m.ticket.length===36&&
             [...room.people].find(p=>p.ticket===m.ticket)
           if(!seat)return send(w,{type:'resumeFailed'})
           if(!seat.offline)return send(w,{type:'resumeBusy'})
@@ -310,7 +319,9 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
           const size=color=>[...r.people].filter(p=>p.team===color).length
           w.team=colors.slice(0,r.teamCount||3).sort((a,b)=>size(a)-size(b))[0]
         }
-        w.room=r;w.nick=m.name;r.people.add(w);state(r);refresh();return
+        w.room=r;w.nick=m.name;r.people.add(w)
+        w.waitingResume=m.waitingResume===true
+        reserveWaiting(w);state(r);refresh();return
       }
       if(m.type==='leave'){depart(r,w);return}
       if(m.type==='kick'||m.type==='updateRules'){
@@ -349,6 +360,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
         for(const p of r.people){
           if(p.offline){clearTimeout(p.expiry);r.people.delete(p)}
           p.ticket=null
+          reserveWaiting(p)
         }
         r.round++;r.revision=0
         r.started=false
@@ -410,7 +422,9 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
           id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
         }]))
         r.started=true
-        for(const p of r.people)if(p.canResume){
+        for(const p of r.people){
+          p.ticket=null
+          if(!p.canResume)continue
           p.ticket=randomUUID()
           send(p,{type:'resumeTicket',room:r.name,ticket:p.ticket})
         }
@@ -462,6 +476,8 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
               const key=data.payload.ability
               if(!/^[A-Za-z0-9_-]{1,64}$/.test(key))return
               if(row.items.has(key)||row.items.size<64)row.items.set(key,(row.items.get(key)||0)+1)
+              // A badge carries no coordinates and cannot execute an attack.
+              broadcast(r,{type:'abilityBadge',id:w.id,key},w)
             }
             delete data.payload.team
             const attack=['NemesisEnemy','NemesisAbility'].includes(data.payload.name)
@@ -478,10 +494,10 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
     w.on('close',()=>{
       const r=w.room
       if(!r)return
-      if(!r.started||!w.ticket)return depart(r,w)
+      if(!w.ticket)return depart(r,w)
       const seat={...identity(w),offline:true,readyState:3}
       replaceSeat(r,w,seat)
-      seat.expiry=setTimeout(()=>depart(r,seat),graceMs)
+      seat.expiry=setTimeout(()=>depart(r,seat),r.started?graceMs:Math.min(graceMs,90000))
       seat.expiry.unref()
       state(r)
     })
