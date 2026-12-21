@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.23'
+const VERSION='0.24'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -168,19 +168,25 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
   }
   return game(event,q)
 }
-function lobby(port=8080,host='127.0.0.1',graceMs=600000){
+function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
   const server=http.createServer((req,res)=>res.end('Relay online\n'))
   const hub=new WebSocketServer({server,path:'/play',maxPayload:65536})
   const rooms=new Map()
-  const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started}))
+  const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started||!!r.countdown}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
+  function cancelCountdown(r){
+    if(!r.countdown)return
+    clearInterval(r.clock);r.clock=null;r.countdown=0
+    refresh()
+  }
   function state(r){
+    if(r.countdown&&[...r.people].some(p=>!p.ready))cancelCountdown(r)
     if(r.winner&&r.stats&&!r.results){
       r.results=[...r.stats.values()].map(({id,name,team,enemies,np,items})=>({
         id,name,team,enemies,np,items:[...items].map(([key,count])=>({key,count}))
       }))
     }
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,coopRounds:true,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,coopRounds:true,countdown:r.countdown||0,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,offline:!!w.offline,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function returnToLobby(p,kicked=false){
@@ -224,6 +230,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
     }
   }
   function depart(r,p){
+    cancelCountdown(r)
     clearTimeout(p.expiry)
     if(!r.people.delete(p))return
     p.room=null;p.ticket=null
@@ -312,6 +319,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
         }
         if(!r||r.password!==m.password)return error('部屋名またはパスワードが違います')
         if(r.round>1&&!m.supportsRounds)return error('連戦中の部屋にはEmber 0.14以降で参加してください')
+        if(r.countdown)return error('カウントダウン中は入室できません')
         if(r.started)return error('プレイ中は入室できません。次のランの待機中に参加してください')
         if(r.people.size>=8)return error('満員です')
         if([...r.people].some(v=>v.nick===m.name))return error('別のプレイヤー名を選んでください')
@@ -324,6 +332,8 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
         reserveWaiting(w);state(r);refresh();return
       }
       if(m.type==='leave'){depart(r,w);return}
+      if(r.countdown&&['kick','updateRules','disableGold','switchTeam','assignTeam','shuffleTeams','start'].includes(m.type))
+        return error('カウントダウン中は操作できません')
       if(m.type==='kick'||m.type==='updateRules'){
         if(w!==r.host)return error('ホスト専用の操作です')
         if(m.round!==r.round)return error('ランが変わりました')
@@ -418,17 +428,27 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000){
       if(m.type==='start'&&w===r.host&&!r.started){
         if(r.rules.teams&&new Set([...r.people].map(p=>p.team)).size<2)return error('2チーム以上に分けてください')
         if([...r.people].some(v=>!v.ready))return error('全員のMOD接続を待ってください')
-        if(r.mode==='Nemesis')r.stats=new Map([...r.people].map(p=>[p.id,{
-          id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
-        }]))
-        r.started=true
-        for(const p of r.people){
-          p.ticket=null
-          if(!p.canResume)continue
-          p.ticket=randomUUID()
-          send(p,{type:'resumeTicket',room:r.name,ticket:p.ticket})
-        }
+        r.countdown=3
         state(r);refresh()
+        r.clock=setInterval(()=>{
+          if([...r.people].some(p=>!p.ready||p.readyState!==1)){
+            cancelCountdown(r);state(r);return
+          }
+          if(--r.countdown>0){state(r);return}
+          clearInterval(r.clock);r.clock=null
+          if(r.mode==='Nemesis')r.stats=new Map([...r.people].map(p=>[p.id,{
+            id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
+          }]))
+          r.started=true
+          for(const p of r.people){
+            p.ticket=null
+            if(!p.canResume)continue
+            p.ticket=randomUUID()
+            send(p,{type:'resumeTicket',room:r.name,ticket:p.ticket})
+          }
+          state(r);refresh()
+        },secondMs)
+        return
       }
       if(m.type==='chat'&&str(m.message,180)&&m.message.trim())broadcast(r,{type:'chat',name:w.nick,message:m.message})
       if(m.type==='gift'&&m.round===r.round)return gift(r,w,m)
