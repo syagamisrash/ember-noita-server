@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.24.7'
+const VERSION='0.24.12'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -152,6 +152,7 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
   switch(p.name){
     case 'NemesisAbility':
       if(!str(p.ability,80)||!p.ability)return
+      if(p.ng===0||p.ng===1)q.ng=p.ng
       q.ability=p.ability
       break
     case 'NemesisEnemy':
@@ -186,7 +187,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         id,name,team,enemies,np,items:[...items].map(([key,count])=>({key,count}))
       }))
     }
-    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,coopRounds:true,countdown:r.countdown||0,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
+    for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,abilitySync:true,coopRounds:true,countdown:r.countdown||0,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
       host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,offline:!!w.offline,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function returnToLobby(p,kicked=false){
@@ -229,11 +230,33 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
       reply(sender,m.ok===true?'sent':'refund',g.id,w.nick)
     }
   }
+  // A shop position is shared by all teams, but not by different worlds or rounds.
+  function slot(p){
+    if(!p||![0,1].includes(p.ng)||![p.x,p.y].every(v=>Number.isInteger(v)&&finite(v)))return
+    return p.ng+':'+p.x+':'+p.y
+  }
+  function claim(r,w,m){
+    if(!r.started||r.mode!=='Nemesis'||m.round!==r.round||!w.ready)return
+    if(m.type==='abilitySync'){
+      const used=[...r.taken.values()]
+      for(let i=0;i<used.length;i+=32)send(w,{type:'abilityTaken',round:r.round,slots:used.slice(i,i+32)})
+      return
+    }
+    const key=slot(m)
+    if(!key||!Number.isSafeInteger(m.request)||!str(m.ability,64)||!m.ability)return
+    const {x,y,ng,request,ability}=m
+    const used=r.taken.has(key)
+    const allowed=!used&&!r.winner&&!w.out&&r.taken.size<1024&&
+      ![...r.people].some(p=>p.claim?.until>Date.now()&&(p===w||p.claim.key===key))
+    if(allowed)w.claim={key,request,ability,until:Date.now()+8000}
+    send(w,{type:'abilityPermit',round:r.round,x,y,ng,request,allowed,used})
+  }
   function depart(r,p){
     cancelCountdown(r)
     clearTimeout(p.expiry)
     if(!r.people.delete(p))return
     p.room=null;p.ticket=null
+    for(const peer of r.people)if(peer.gift?.target===p)peer.gift=null
     if(r.host===p){
       rooms.delete(r.name)
       for(const peer of r.people)returnToLobby(peer)
@@ -327,10 +350,12 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
           const size=color=>[...r.people].filter(p=>p.team===color).length
           w.team=colors.slice(0,r.teamCount||3).sort((a,b)=>size(a)-size(b))[0]
         }
+        w.claim=null;w.ng=0
         w.room=r;w.nick=m.name;r.people.add(w)
         w.waitingResume=m.waitingResume===true
         reserveWaiting(w);state(r);refresh();return
       }
+      if(m.type==='abilitySync'||m.type==='abilityClaim')return claim(r,w,m)
       if(m.type==='leave'){depart(r,w);return}
       if(r.countdown&&['kick','updateRules','disableGold','switchTeam','assignTeam','shuffleTeams','start'].includes(m.type))
         return error('カウントダウン中は操作できません')
@@ -368,16 +393,16 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         const old=r.rules.seed
         do{r.rules.seed=newSeed()}while(r.rules.seed===old)
         for(const p of r.people){
-          if(p.offline){clearTimeout(p.expiry);r.people.delete(p)}
+          if(p.offline){clearTimeout(p.expiry);r.people.delete(p);continue}
           p.ticket=null
           reserveWaiting(p)
         }
-        r.round++;r.revision=0
+        r.round++;r.revision=0;r.taken=null
         r.started=false
         r.winner=undefined; r.finish=undefined; r.stats=r.results=undefined
         if(r.mode==='Together')r.bank={items:new Map(),gold:0,bytes:0}
         for(const p of r.people){
-          Object.assign(p,{ready:false,seed:null,out:false,wands:undefined,perks:undefined,share:false,receive:false,
+          Object.assign(p,{claim:null,ng:0,ready:false,seed:null,out:false,wands:undefined,perks:undefined,share:false,receive:false,
             captureState:null,watch:null,watchUntil:0,clipLeft:0,clipUntil:0,lastReplay:0,lastLive:0})
         }
         state(r);refresh();return
@@ -439,6 +464,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
           if(r.mode==='Nemesis')r.stats=new Map([...r.people].map(p=>[p.id,{
             id:p.id,name:p.nick,team:p.team,np:0,enemies:0,items:new Map()
           }]))
+          r.taken=new Map()
           r.started=true
           for(const p of r.people){
             p.ticket=null
@@ -480,6 +506,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
           state(r)
         }
         if(r.mode==='Nemesis'){
+          if(data.event==='PlayerUpdate'&&data.payload.ng!=null)w.ng=data.payload.ng
           if(data.event==='PlayerDeath'){
             if(w.out)return
             if(!data.payload.isWin)w.out=true
@@ -495,6 +522,21 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
             if(data.payload.name==='NemesisAbility'){
               const key=data.payload.ability
               if(!/^[A-Za-z0-9_-]{1,64}$/.test(key))return
+              const {x,y,ng=w.ng||0}=data.payload
+              const position=slot({x,y,ng})
+              if(m.payload.request!=null){
+                const lease=w.claim
+                if(!lease||m.round!==r.round||lease.key!==position||lease.until<Date.now()||
+                    lease.request!==m.payload.request||lease.ability!==key)return
+                w.claim=null
+              }else if(position&&[...r.people].some(p=>p.claim?.key===position&&p.claim.until>Date.now()))return
+              if(position){
+                if(r.taken.has(position)||r.taken.size>=1024)return
+                const item={x,y,ng}
+                data.payload.ng=ng
+                r.taken.set(position,item)
+                broadcast(r,{type:'abilityTaken',round:r.round,slots:[item]})
+              }
               if(row.items.has(key)||row.items.size<64)row.items.set(key,(row.items.get(key)||0)+1)
               // A badge carries no coordinates and cannot execute an attack.
               broadcast(r,{type:'abilityBadge',id:w.id,key},w)
@@ -511,10 +553,10 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         broadcast(r,{type:'game',...data},w)
       }
     })
-    w.on('close',()=>{
+    w.on('close',code=>{
       const r=w.room
       if(!r)return
-      if(!w.ticket)return depart(r,w)
+      if(code===4001||!w.ticket)return depart(r,w)
       const seat={...identity(w),offline:true,readyState:3}
       replaceSeat(r,w,seat)
       seat.expiry=setTimeout(()=>depart(r,seat),r.started?graceMs:Math.min(graceMs,90000))
