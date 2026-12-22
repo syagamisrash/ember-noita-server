@@ -3,7 +3,7 @@ const {bank}=require('./bank')
 const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
-const VERSION='0.24'
+const VERSION='0.24.7'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -13,7 +13,7 @@ function updateNotice(version,latest=VERSION){
     if(diff<=0)return
   }
   const from=valid?'現在のEmber '+version+'　':''
-  return {type:'notice',update:true,message:from+'推奨版 '+latest+'　Emberを更新してください。配布元から新版のZIPを入手し、別フォルダーに展開して Ember.cmd を起動してください。'}
+  return {type:'notice',update:true,latest,message:from+'推奨版 '+latest+'　Emberを更新してください。配布元から新版のZIPを入手し、別フォルダーに展開して Ember.cmd を起動してください。'}
 }
 // Inventory is display-only. Never relay asset paths or arbitrary mod fields.
 function perkIds(input){
