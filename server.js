@@ -172,8 +172,10 @@ function sanitize({event,payload:p}, userId, mode, rules={}) {
 function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
   const server=http.createServer((req,res)=>res.end('Relay online\n'))
   const hub=new WebSocketServer({server,path:'/play',maxPayload:65536})
+  // ws re-emits HTTP bind errors. The LAN launcher retries them on server.
+  hub.on('error',err=>{if(server.listening)console.warn(err.message)})
   const rooms=new Map()
-  const list=()=>[...rooms.values()].map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started||!!r.countdown}))
+  const list=()=>[...rooms.values()].filter(r=>!r.soloUntil).map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started||!!r.countdown}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
   function cancelCountdown(r){
     if(!r.countdown)return
@@ -322,12 +324,17 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
           if(!seat)return send(w,{type:'resumeFailed'})
           if(!seat.offline)return send(w,{type:'resumeBusy'})
           clearTimeout(seat.expiry)
+          const hidden=!!room.soloUntil
+          delete room.soloUntil
           Object.assign(w,identity(seat))
           replaceSeat(room,seat,w)
-          state(room);return
+          state(room)
+          if(hidden)refresh()
+          return
         }
         if(!['create','join'].includes(m.type)||!str(m.name,24)||!m.name.trim()||!str(m.room,32)||!m.room.trim()||!str(m.password,64))return error('名前・部屋名・パスワードを確認してください')
         r=rooms.get(m.room)
+        if(r?.soloUntil)return error('切断したホストの復帰待ちです。あと約'+Math.max(1,Math.ceil((r.soloUntil-Date.now())/1000))+'秒で復帰しなければ同じ部屋名を使えます。')
         if(m.type==='create'){
           if(r)return error('同名の部屋があります')
           if(m.mode==='NAP')m.mode='Nemesis'
@@ -559,7 +566,10 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
       if(code===4001||!w.ticket)return depart(r,w)
       const seat={...identity(w),offline:true,readyState:3}
       replaceSeat(r,w,seat)
-      seat.expiry=setTimeout(()=>depart(r,seat),r.started?graceMs:Math.min(graceMs,90000))
+      const solo=r.started&&r.host===seat&&r.people.size===1
+      const delay=solo?Math.min(graceMs,60000):r.started?graceMs:Math.min(graceMs,90000)
+      if(solo){r.soloUntil=Date.now()+delay;refresh()}
+      seat.expiry=setTimeout(()=>depart(r,seat),delay)
       seat.expiry.unref()
       state(r)
     })
