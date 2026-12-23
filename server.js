@@ -63,8 +63,14 @@ const {WebSocketServer} = require('ws')
 
 function send(ws, data) {
   if (ws?.readyState !== 1) return
-  if (ws.bufferedAmount > 262144) return ws.terminate()
-  ws.send(JSON.stringify(data))
+  if (ws.bufferedAmount > 262144) {
+    if(ws.relayId)return ws.close(4009,'send backlog')
+    ws.backlog=true
+    return ws.terminate()
+  }
+  const message=JSON.stringify(data)
+  ws.recordSend?.(data,Buffer.byteLength(message))
+  ws.send(message)
 }
 function game(event, payload={}) { return {event,payload} }
 const finite = n => Number.isFinite(n) && Math.abs(n)<1e9
@@ -290,24 +296,34 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
       w.gift=null
       send(w,{type:'notice',message:'送金結果を確認できません。相手の残高を確認してください。'})
     }
-    if(!w.alive){w.terminate();continue}
+    if(w.readyState!==1)continue
+    if(!w.alive){w.timeout=true;w.terminate();continue}
     w.alive=false;w.ping()
   }},25000)
   server.on('close',()=>clearInterval(timer))
   hub.on('connection',(w,req)=>{
-    if(req.headers.origin||hub.clients.size>128)return w.close()
+    if(req.headers.origin||hub.clients.size>128)return w.close(1008,req.headers.origin?'origin':'capacity')
     w.alive=true;w.on('pong',()=>w.alive=true)
-    w.on('error',()=>w.terminate())
+    w.on('error',e=>{w.failure=e.code||'socket';w.terminate()})
+    w.relayId=randomUUID()
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true})
+    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,relayId:w.relayId})
     // Older clients omit the version but can already display notices.
     const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
     if(notice)send(w,notice)
-    let time=Date.now(),count=0
+    // Allow two seconds of accumulated input after short stalls, still 60/s sustained.
+    let time=performance.now(),tokens=120,lastInput=Date.now(),peak=0
     w.on('message',buf=>{
-      if(Date.now()-time>1000){time=Date.now();count=0}
-      if(++count>60)return w.close(1008)
+      if(w.readyState!==1)return
+      const now=performance.now()
+      tokens=Math.min(120,tokens+(now-time)*0.06)
+      time=now
+      if(tokens<1)return w.close(1008,'rate limit')
+      tokens--
+      peak=Math.max(peak,Math.ceil(120-tokens))
+      lastInput=Date.now()
+      w.alive=true
       let m
       try{m=JSON.parse(buf)}catch{return}
       if(!m)return
@@ -562,6 +578,10 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     })
     w.on('close',code=>{
       const r=w.room
+      if(r||w.failure||w.timeout||code===1008||code===4009)
+        console.log(JSON.stringify({at:new Date().toISOString(),relayId:w.relayId,code,
+          cause:w.timeout?'heartbeat timeout':w.failure||(code===4009?'send backlog':code===1008?'rate limit':'closed'),
+          idleMs:Date.now()-lastInput,peakTokensUsed:peak,started:r?.started,people:r?.people.size}))
       if(!r)return
       if(code===4001||!w.ticket)return depart(r,w)
       const seat={...identity(w),offline:true,readyState:3}
