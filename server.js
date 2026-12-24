@@ -80,6 +80,7 @@ function roomRules(mode,input,seed){
   const gold=input?.gold
   return {seed,gold:Number.isInteger(gold)&&gold>=0&&gold<=1000000?gold:0,
     teams:mode!=='Together'&&input?.teams===true,explore:mode!=='Together'&&input?.explore===true,
+    starterPerks:mode==='Nemesis'&&input?.starterPerks===true,
     noTeleport:mode!=='Together'&&input?.noTeleport===true,
     hearts:mode==='Together'&&coop?.hearts!==false,orbs:coop?.orbs===true,shift:coop?.shift===true,steve:coop?.steve===true,
     perks:['team','all'].includes(coop?.perks)?coop.perks:'off',
@@ -196,7 +197,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
       }))
     }
     for(const peer of r.people)send(peer,{type:'state',room:r.name,mode:r.mode,revision:r.revision,round:r.round,abilitySync:true,coopRounds:true,countdown:r.countdown||0,started:r.started,rules:r.rules,winner:r.winner,finish:r.finish,results:r.results,
-      host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,offline:!!w.offline,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
+      starterSlot:peer.starterSlot,host:peer===r.host,id:peer.id,players:[...r.people].map(w=>({name:w.nick,userId:w.id,offline:!!w.offline,ready:w.ready,seed:w.seed,team:w.team,out:!!w.out}))})
   }
   function returnToLobby(p,kicked=false){
     clearTimeout(p.expiry)
@@ -282,15 +283,15 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     old.room=null
   }
   function identity(p){
-    const {id,nick,team,out,ticket,room,supportsRounds,lastGift,waitingResume}=p
-    return {id,nick,team,out,ticket,room,supportsRounds,lastGift,waitingResume,ready:false}
+    const {id,nick,team,out,ticket,room,supportsRounds,lastGift,starterSlot,waitingResume}=p
+    return {id,nick,team,out,ticket,room,supportsRounds,lastGift,starterSlot,waitingResume,ready:false}
   }
   function reserveWaiting(p){
     if(!p.waitingResume)return
     p.ticket=randomUUID()
     send(p,{type:'waitingTicket',room:p.room.name,ticket:p.ticket})
   }
-  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true})}
+  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,starterRules:true})}
   const timer=setInterval(()=>{for(const w of hub.clients){
     if(w.gift&&Date.now()-w.lastGift>15000){
       w.gift=null
@@ -308,7 +309,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     w.relayId=randomUUID()
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,relayId:w.relayId})
+    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,starterRules:true,relayId:w.relayId})
     // Older clients omit the version but can already display notices.
     const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
     if(notice)send(w,notice)
@@ -455,6 +456,10 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         else if(Number.isInteger(m.round)&&m.round<r.round)return
         else if(r.round>1)return error('次の試合にはEmber 0.14以降が必要です')
         const seed=Number.isSafeInteger(m.seed)?m.seed:null
+        if(r.rules.starterPerks&&m.value===true&&m.starterReady!==true){
+          if(w.ready){w.ready=false;state(r)}
+          return error('スターターパークには Ember 0.25.0 以降と対応MODが必要です')
+        }
         if(r.mode==='Nemesis'&&m.value===true&&m.noTeleport!==r.rules.noTeleport){
           if(w.ready){w.ready=false;state(r)}
           return error('テレポート設定が一致しません。Emberと統合MODを0.15に更新し、新規ゲームを開始してください')
@@ -489,7 +494,9 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
           }]))
           r.taken=new Map()
           r.started=true
+          let slot=0
           for(const p of r.people){
+            p.starterSlot=r.rules.starterPerks?slot++:undefined
             p.ticket=null
             if(!p.canResume)continue
             p.ticket=randomUUID()
