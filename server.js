@@ -4,6 +4,7 @@ const {relay}=require('./video')
 const {randomUUID,randomInt} = require('node:crypto')
 const colors=['Red','Blue','Green']
 const VERSION='0.24.12'
+const RELAY_VERSION='0.25.11'
 function updateNotice(version,latest=VERSION){
   const valid=typeof version==='string'&&/^\d{1,6}\.\d{1,6}(?:\.\d{1,6})?$/.test(version)
   if(valid){
@@ -182,7 +183,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
   // ws re-emits HTTP bind errors. The LAN launcher retries them on server.
   hub.on('error',err=>{if(server.listening)console.warn(err.message)})
   const rooms=new Map()
-  const list=()=>[...rooms.values()].filter(r=>!r.soloUntil).map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started||!!r.countdown}))
+  const list=()=>[...rooms.values()].filter(r=>!r.host.offline).map(r=>({name:r.name,mode:r.mode,count:r.people.size,locked:!!r.password,started:r.started||!!r.countdown}))
   function broadcast(r,msg,skip){for(const peer of r.people)if(peer!==skip)send(peer,msg)}
   function cancelCountdown(r){
     if(!r.countdown)return
@@ -261,6 +262,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     send(w,{type:'abilityPermit',round:r.round,x,y,ng,request,allowed,used})
   }
   function depart(r,p){
+    if(rooms.get(r.name)!==r||!r.people.has(p))return
     cancelCountdown(r)
     clearTimeout(p.expiry)
     if(!r.people.delete(p))return
@@ -291,17 +293,48 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     p.ticket=randomUUID()
     send(p,{type:'waitingTicket',room:p.room.name,ticket:p.ticket})
   }
-  function refresh(){for(const w of hub.clients)if(!w.room)send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,starterRules:true})}
+  function snapshot(w){
+    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,starterRules:true,relayId:w.relayId,relayVersion:RELAY_VERSION})
+  }
+  function refresh(){for(const w of hub.clients)if(!w.room)snapshot(w)}
+  function disconnect(w,code){
+    const r=w.room
+    if(!r||!r.people.has(w))return
+    if(code===4001||!w.ticket)return depart(r,w)
+    const solo=r.started&&r.host===w&&r.people.size===1
+    const delay=solo?Math.min(graceMs,60000):r.started?graceMs:Math.min(graceMs,90000)
+    const seat={...identity(w),offline:true,readyState:3,until:Date.now()+delay}
+    replaceSeat(r,w,seat)
+    seat.expiry=setTimeout(()=>depart(r,seat),delay)
+    seat.expiry.unref()
+    state(r)
+    if(r.host===seat)refresh()
+  }
+  // Reconcile the room registry independently of socket close events.
+  function sweep(){
+    for(const r of rooms.values())for(const p of [...r.people]){
+      if(p.offline){
+        if(p.until<=Date.now())depart(r,p)
+      }else if(p.readyState!==1||!hub.clients.has(p)||p.staleClient()){
+        p.timeout=true
+        disconnect(p)
+        p.terminate()
+      }
+    }
+  }
+  const cleanup=setInterval(sweep,5000)
+  cleanup.unref()
   const timer=setInterval(()=>{for(const w of hub.clients){
     if(w.gift&&Date.now()-w.lastGift>15000){
       w.gift=null
       send(w,{type:'notice',message:'送金結果を確認できません。相手の残高を確認してください。'})
     }
     if(w.readyState!==1)continue
-    if(!w.alive){w.timeout=true;w.terminate();continue}
+    // A proxy can still answer ping after the Ember process is gone.
+    if(!w.alive||w.staleClient()){w.timeout=true;w.terminate();continue}
     w.alive=false;w.ping()
   }},25000)
-  server.on('close',()=>clearInterval(timer))
+  server.on('close',()=>{clearInterval(timer);clearInterval(cleanup)})
   hub.on('connection',(w,req)=>{
     if(req.headers.origin||hub.clients.size>128)return w.close(1008,req.headers.origin?'origin':'capacity')
     w.alive=true;w.on('pong',()=>w.alive=true)
@@ -309,12 +342,14 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
     w.relayId=randomUUID()
     w.id=randomUUID();w.ready=false
     const error=message=>send(w,{type:'error',message})
-    send(w,{type:'rooms',rooms:list(),appHeartbeat:true,resumeSupported:true,teleportRules:true,starterRules:true,relayId:w.relayId})
+    sweep()
+    snapshot(w)
     // Older clients omit the version but can already display notices.
     const notice=updateNotice(new URLSearchParams(req.url.split('?')[1]).get('emberVersion'))
     if(notice)send(w,notice)
     // Allow two seconds of accumulated input after short stalls, still 60/s sustained.
     let time=performance.now(),tokens=120,lastInput=Date.now(),peak=0
+    w.staleClient=()=>!!(w.waitingResume||w.appPulse)&&Date.now()-lastInput>65000
     w.on('message',buf=>{
       if(w.readyState!==1)return
       const now=performance.now()
@@ -329,20 +364,25 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
       try{m=JSON.parse(buf)}catch{return}
       if(!m)return
       if(m.type==='heartbeat'){
+        w.appPulse=true
         w.alive=true
         return send(w,{type:'heartbeat'})
       }
       let r=w.room
       if(!r){
+        if(m.type==='listRooms')return snapshot(w)
+        if(m.type==='create'||m.type==='join'||m.type==='resume')sweep()
         if(m.type==='resume'){
           const room=rooms.get(m.room)
           const seat=room&&typeof m.ticket==='string'&&m.ticket.length===36&&
             [...room.people].find(p=>p.ticket===m.ticket)
           if(!seat)return send(w,{type:'resumeFailed'})
-          if(!seat.offline)return send(w,{type:'resumeBusy'})
+          if(!seat.offline){
+            if(seat.staleClient()){seat.timeout=true;seat.terminate()}
+            return send(w,{type:'resumeBusy'})
+          }
           clearTimeout(seat.expiry)
-          const hidden=!!room.soloUntil
-          delete room.soloUntil
+          const hidden=seat===room.host
           Object.assign(w,identity(seat))
           replaceSeat(room,seat,w)
           state(room)
@@ -351,7 +391,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         }
         if(!['create','join'].includes(m.type)||!str(m.name,24)||!m.name.trim()||!str(m.room,32)||!m.room.trim()||!str(m.password,64))return error('名前・部屋名・パスワードを確認してください')
         r=rooms.get(m.room)
-        if(r?.soloUntil)return error('切断したホストの復帰待ちです。あと約'+Math.max(1,Math.ceil((r.soloUntil-Date.now())/1000))+'秒で復帰しなければ同じ部屋名を使えます。')
+        if(r?.host.offline)return error('切断したホストの復帰待ちです。あと約'+Math.max(1,Math.ceil((r.host.until-Date.now())/1000))+'秒で復帰しなければ同じ部屋名を使えます。')
         if(m.type==='create'){
           if(r)return error('同名の部屋があります')
           if(m.mode==='NAP')m.mode='Nemesis'
@@ -589,16 +629,7 @@ function lobby(port=8080,host='127.0.0.1',graceMs=600000,secondMs=1000){
         console.log(JSON.stringify({at:new Date().toISOString(),relayId:w.relayId,code,
           cause:w.timeout?'heartbeat timeout':w.failure||(code===4009?'send backlog':code===1008?'rate limit':'closed'),
           idleMs:Date.now()-lastInput,peakTokensUsed:peak,started:r?.started,people:r?.people.size}))
-      if(!r)return
-      if(code===4001||!w.ticket)return depart(r,w)
-      const seat={...identity(w),offline:true,readyState:3}
-      replaceSeat(r,w,seat)
-      const solo=r.started&&r.host===seat&&r.people.size===1
-      const delay=solo?Math.min(graceMs,60000):r.started?graceMs:Math.min(graceMs,90000)
-      if(solo){r.soloUntil=Date.now()+delay;refresh()}
-      seat.expiry=setTimeout(()=>depart(r,seat),delay)
-      seat.expiry.unref()
-      state(r)
+      disconnect(w,code)
     })
   })
   return server.listen(port,host)
